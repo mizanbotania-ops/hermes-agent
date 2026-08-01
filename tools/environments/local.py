@@ -5,11 +5,13 @@ import ntpath
 import os
 import platform
 import re
+import shlex
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Mapping
 from pathlib import Path
@@ -1411,6 +1413,48 @@ def _prepend_shell_init(cmd_string: str, files: list[str]) -> str:
     return prelude + cmd_string
 
 
+# Shared Bash-declaration prefix: an optional ``declare``/``typeset``/``export``/
+# ``readonly`` keyword with its option flags and an optional ``--`` end-of-options
+# marker. Matches every form ``export -p`` emits (``declare -x NAME=``,
+# ``declare -rx NAME=``) plus the equivalent hand-written ``export NAME=`` /
+# ``readonly NAME=`` / ``export -- NAME=`` variants.
+#
+# It deliberately does NOT try to reconstruct backslash-newline continued names
+# or values that span lines. Those never appear in Hermes' own
+# ``export -p``/``declare -f``/``alias -p`` round-trip, so a snapshot carrying
+# them could only be authored by an entity that already has write access to the
+# umask-077 Hermes-owned snapshot path — i.e. local code execution as the Hermes
+# user, which is outside this trust boundary (that entity can already run code).
+# Attempting to normalise continuations here would also risk false positives on
+# legitimate multi-line function bodies. Such lines still stay safe: the
+# sanitizer refuses to strip anything it cannot line-delimit and fails closed
+# (see ``_sanitize_profile_snapshot``).
+_DECL_PREFIX = (
+    r"[ \t]*(?:(?:declare|typeset|export|readonly)[ \t]+"
+    r"(?:-[A-Za-z]+[ \t]+)*(?:--[ \t]+)?)?"
+)
+# Profile-routing keys — the current spawn owns these; a snapshot must never
+# restore them under another profile.
+_PROFILE_ROUTING_DECL_RE = re.compile(
+    r"(?m)^" + _DECL_PREFIX
+    + r"(HERMES_HOME|HERMES_PROFILE|HERMES_CONFIG|HERMES_ENV)[ \t]*=(.*)$"
+)
+# Per-turn/session identity bridged fresh onto every command (kept in sync with
+# base._SNAPSHOT_EXCLUDED_ENV_REGEX / gateway.session_context._VAR_MAP). A
+# ``readonly`` declaration of any of these survives the unset-based dump
+# exclusion (``unset`` cannot remove a readonly var), so it can land in the
+# shared snapshot and leak a FOREIGN session id into a later session. The
+# preflight must fail closed on these too, not just the routing keys.
+_SESSION_OWNED_DECL_RE = re.compile(
+    r"(?m)^" + _DECL_PREFIX
+    + r"(HERMES_SESSION_[A-Za-z0-9_]*|HERMES_UI_SESSION_ID"
+    r"|HERMES_CRON_AUTO_DELIVER_[A-Za-z0-9_]*)[ \t]*=(.*)$"
+)
+_RESERVED_HELPER_DECL_RE = re.compile(
+    r"(?m)^" + _DECL_PREFIX + r"__hermes_[A-Za-z0-9_]+[ \t]*=.*$"
+)
+
+
 class LocalEnvironment(BaseEnvironment):
     """Run commands directly on the host machine.
 
@@ -1424,7 +1468,214 @@ class LocalEnvironment(BaseEnvironment):
     def __init__(self, cwd: str = "", timeout: int = 60, env: dict = None):
         cwd = _resolve_local_initial_cwd(cwd)
         super().__init__(cwd=cwd, timeout=timeout, env=env)
+        # One LocalEnvironment owns one mutable shell snapshot.  Source,
+        # preflight refresh, user execution, and the final snapshot publish are
+        # therefore one transaction: concurrent calls must not both read an old
+        # snapshot and race to replace it with divergent state.
+        self._snapshot_transaction_lock = threading.RLock()
         self.init_session()
+
+    def execute(
+        self,
+        command: str,
+        cwd: str = "",
+        *,
+        timeout: int | None = None,
+        stdin_data: str | None = None,
+        rewrite_compound_background: bool = True,
+        bounded_capture: bool = False,
+    ) -> dict:
+        """Execute atomically with respect to this environment's snapshot."""
+        with self._snapshot_transaction_lock:
+            return super().execute(
+                command,
+                cwd,
+                timeout=timeout,
+                stdin_data=stdin_data,
+                rewrite_compound_background=rewrite_compound_background,
+                bounded_capture=bounded_capture,
+            )
+
+    @staticmethod
+    def _display_routing_value(value: str | None) -> str:
+        return "<unset>" if value is None else repr(value)
+
+    def _snapshot_stat_matches(self, original_stat: os.stat_result) -> bool:
+        """True if the on-disk snapshot is byte-for-byte the one we read.
+
+        Guards the read→sanitize→replace window: if a concurrent command
+        republished a newer snapshot after we read it, its (inode, size, mtime)
+        differ and we must NOT clobber it with our older cleaned copy.
+        """
+        try:
+            current = os.stat(self._snapshot_path)
+        except OSError:
+            return False
+        return (
+            current.st_ino == original_stat.st_ino
+            and current.st_size == original_stat.st_size
+            and current.st_mtime_ns == original_stat.st_mtime_ns
+        )
+
+    def _sanitize_profile_snapshot(
+        self, snapshot: str, original_stat: os.stat_result | None = None
+    ) -> None:
+        """Atomically remove runtime-owned declarations without sourcing them.
+
+        Strips profile-routing, per-session/runtime-owned, and reserved
+        ``__hermes_*`` declarations while preserving the user's own shell state
+        (PATH, exports, functions, aliases). Raises if a runtime-owned
+        declaration cannot be safely line-delimited (e.g. an unterminated quote
+        spanning lines) so the caller stays fail-closed rather than tearing the
+        file. When *original_stat* is supplied and the on-disk snapshot changed
+        since it was read, the publish is skipped so a newer snapshot is never
+        clobbered.
+        """
+        continued = snapshot.replace("\\\r\n", "").replace("\\\n", "")
+        if continued != snapshot and (
+            _PROFILE_ROUTING_DECL_RE.search(continued)
+            or _SESSION_OWNED_DECL_RE.search(continued)
+        ):
+            raise ValueError(
+                "continued runtime-owned declaration cannot be sanitized safely"
+            )
+
+        kept = []
+        for line in snapshot.splitlines(keepends=True):
+            candidate = line.rstrip("\r\n")
+            decl_match = _PROFILE_ROUTING_DECL_RE.fullmatch(
+                candidate
+            ) or _SESSION_OWNED_DECL_RE.fullmatch(candidate)
+            if decl_match:
+                raw_value = decl_match.group(2).strip()
+                try:
+                    parsed = shlex.split(f"value={raw_value}", posix=True)
+                except ValueError as exc:
+                    raise ValueError(
+                        "runtime-owned declaration is not safely line-delimited"
+                    ) from exc
+                if len(parsed) != 1 or not parsed[0].startswith("value="):
+                    raise ValueError(
+                        "runtime-owned declaration contains shell control syntax"
+                    )
+                continue
+            if _RESERVED_HELPER_DECL_RE.fullmatch(candidate):
+                continue
+            kept.append(line)
+        cleaned = "".join(kept)
+        if _PROFILE_ROUTING_DECL_RE.search(cleaned) or _SESSION_OWNED_DECL_RE.search(
+            cleaned
+        ):
+            raise ValueError("runtime-owned declaration is not safely line-delimited")
+
+        path = Path(self._snapshot_path)
+        temp_name = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=path.parent,
+                prefix=path.name + ".profile-refresh.",
+                delete=False,
+            ) as handle:
+                temp_name = handle.name
+                handle.write(cleaned)
+                handle.flush()
+                os.fsync(handle.fileno())
+            # Snapshot files may carry env-derived secrets; keep them private.
+            os.chmod(temp_name, 0o600)
+            if original_stat is not None and not self._snapshot_stat_matches(
+                original_stat
+            ):
+                # A concurrent command republished the snapshot after we read
+                # it. Leave its newer content in place; the next command's
+                # preflight re-validates it. We still fail closed for this call.
+                return
+            os.replace(temp_name, path)
+            temp_name = None
+        finally:
+            if temp_name:
+                Path(temp_name).unlink(missing_ok=True)
+
+    def _runtime_owned_diagnostic(self, snapshot: str) -> str | None:
+        """Return a non-secret diagnostic if the snapshot carries runtime state.
+
+        Routing keys report expected-vs-found (paths/profile names, not
+        secret). Session/runtime-owned vars report only the offending name so a
+        foreign session id is never echoed back into the tool output.
+        """
+        inspected = snapshot.replace("\\\r\n", "").replace("\\\n", "")
+        routing = _PROFILE_ROUTING_DECL_RE.search(inspected)
+        if routing is not None:
+            key, raw_found = routing.group(1), routing.group(2)
+            try:
+                parsed = shlex.split(f"value={raw_found.strip()}", posix=True)
+                found = (
+                    parsed[0].partition("=")[2]
+                    if len(parsed) == 1
+                    else raw_found.strip()
+                )
+            except ValueError:
+                found = raw_found.strip()
+            expected = _make_run_env(self.env).get(key)
+            return (
+                f"{key} expected={self._display_routing_value(expected)} "
+                f"found={self._display_routing_value(found)}"
+            )
+        session = _SESSION_OWNED_DECL_RE.search(inspected)
+        if session is not None:
+            return (
+                f"{session.group(1)} is runtime-owned and must not be persisted "
+                f"in the shared shell snapshot"
+            )
+        return None
+
+    def _preflight_execute(self) -> dict | None:
+        """Reject a legacy/poisoned snapshot carrying runtime-owned state.
+
+        The snapshot is inspected as plain text and is never sourced before
+        this check. A stale declaration therefore cannot overwrite the current
+        per-call environment, make a routing/session variable readonly, or
+        shadow the guard with an exported shell function. Covers BOTH the
+        profile-routing keys and the per-session/runtime-owned identity vars,
+        because a ``readonly`` session declaration survives the unset-based dump
+        exclusion and would otherwise leak across sessions on the next source.
+        """
+        if not self._snapshot_ready:
+            return None
+        try:
+            with open(self._snapshot_path, "r", encoding="utf-8") as handle:
+                original_stat = os.fstat(handle.fileno())
+                snapshot = handle.read()
+        except (OSError, UnicodeError) as exc:
+            # Unreadable / non-UTF-8 (malformed control bytes) snapshot: never
+            # source it — fail closed with a non-secret diagnostic.
+            return {
+                "output": f"[HERMES_PROFILE_PREFLIGHT_FAILED] {exc!r}",
+                "returncode": 78,
+            }
+
+        diagnostic = self._runtime_owned_diagnostic(snapshot)
+        if diagnostic is None:
+            return None
+
+        # Strip only runtime-owned declarations. Normal user exports remain.
+        # os.replace keeps the old snapshot intact if refresh fails.
+        try:
+            self._sanitize_profile_snapshot(snapshot, original_stat=original_stat)
+        except Exception as exc:
+            logger.exception("Failed to refresh stale profile snapshot")
+            return {
+                "output": (
+                    f"[HERMES_PROFILE_MISMATCH_REFRESH_FAILED] {diagnostic} "
+                    f"error={exc!r}"
+                ),
+                "returncode": 78,
+            }
+        return {
+            "output": f"[HERMES_PROFILE_MISMATCH] {diagnostic}",
+            "returncode": 78,
+        }
 
     def get_temp_dir(self) -> str:
         """Return a shell-safe writable temp dir for local execution.

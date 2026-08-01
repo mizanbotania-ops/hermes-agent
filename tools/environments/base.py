@@ -510,9 +510,8 @@ def _cwd_marker(session_id: str) -> str:
     return f"__HERMES_CWD_{session_id}__"
 
 
-# Per-session variables that the gateway bridges freshly onto every command's
-# process environment (via tools/environments/local._inject_session_context_env,
-# reading gateway.session_context._VAR_MAP). They must NEVER be persisted into
+# Per-turn/session and profile-routing variables that Hermes bridges freshly
+# onto every command's process environment. They must NEVER be persisted into
 # the shared bash session snapshot: a single long-lived backend serves many
 # concurrent sessions (the messaging gateway, TUI, desktop/web dashboard all
 # collapse the terminal to one "default" environment), so ``export -p`` dumping
@@ -522,14 +521,22 @@ def _cwd_marker(session_id: str) -> str:
 # HERMES_SESSION_ID leak via the shared snapshot). Stripping them from the
 # snapshot is safe because they are re-injected on every command; a snapshot
 # should only carry the user's own shell state (PATH, functions, exports they
-# set), not Hermes' per-turn session identity.
+# set), not Hermes' per-turn session identity or profile routing.
 #
 # Kept in sync with gateway.session_context._VAR_MAP: every bridged name starts
 # with one of these prefixes (or is HERMES_UI_SESSION_ID). Used by unit tests
 # as the Python-side contract for the exclusion set; the dump path unsets by
 # name/prefix instead of grepping declare lines (see below / issue #71296).
+#
+# The profile-routing keys (HERMES_HOME/PROFILE/CONFIG/ENV) are excluded here
+# too: the current spawn owns the routing identity and re-injects it per
+# command, so a persisted copy is stale by definition. LocalEnvironment adds a
+# text-level preflight (see LocalEnvironment._preflight_execute) that fails
+# closed if a legacy/poisoned snapshot still carries one of these — e.g. a
+# ``readonly`` declaration that ``unset`` cannot remove from the dump.
 _SNAPSHOT_EXCLUDED_ENV_REGEX = (
-    "^declare -x (HERMES_SESSION_|HERMES_UI_SESSION_ID|HERMES_CRON_AUTO_DELIVER_|HERMES_CRON_SESSION)"
+    "^declare -x (HERMES_SESSION_|HERMES_UI_SESSION_ID|HERMES_CRON_AUTO_DELIVER_"
+    "|HERMES_CRON_SESSION|HERMES_HOME|HERMES_PROFILE|HERMES_CONFIG|HERMES_ENV)"
 )
 _SHELL_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -539,8 +546,8 @@ def _export_dump_excluding_session_vars(
     excluded_names: Iterable[str] = (),
 ) -> str:
     """Return a shell snippet that dumps ``export -p`` to *tmp_path* minus the
-    per-session bridged vars (see ``_SNAPSHOT_EXCLUDED_ENV_REGEX``) and any
-    additional names supplied by the caller.
+    per-session bridged and profile-routing vars (see
+    ``_SNAPSHOT_EXCLUDED_ENV_REGEX``), plus additional caller-supplied names.
 
     Unset the bridged vars in a subshell *before* ``export -p``. A line-based
     ``grep -vE`` filter is unsafe: bash 3.2 prints a value containing a newline
@@ -572,16 +579,17 @@ def _export_dump_excluding_session_vars(
         extra_unset = f" {extra_unset}"
     return (
         "{ ( "
-        "unset ${!HERMES_SESSION_*} ${!HERMES_CRON_AUTO_DELIVER_*} "
+        "builtin unset ${!HERMES_SESSION_*} ${!HERMES_CRON_AUTO_DELIVER_*} "
         # AI_AGENT / HERMES_AGENT are per-command attribution markers
         # (re-exported by every _wrap_command with outer-harness-preserving
         # ${VAR:-default} semantics).  Persisting them into the snapshot
         # would make the FIRST command's value override a later outer
         # harness value arriving via the process env, exactly like the
         # session-var leak this dump already guards against.
-        "AI_AGENT HERMES_AGENT "
-        f"HERMES_UI_SESSION_ID{extra_unset} 2>/dev/null; "
-        "export -p; "
+        "AI_AGENT HERMES_AGENT HERMES_UI_SESSION_ID HERMES_CRON_SESSION "
+        "HERMES_HOME HERMES_PROFILE HERMES_CONFIG HERMES_ENV"
+        f"{extra_unset} 2>/dev/null; "
+        "builtin export -p; "
         ") || true; } "
         f"> {tmp_path}"
     )
@@ -771,7 +779,8 @@ class BaseEnvironment(ABC):
             f"echo 'set +u' >> {_snap_tmp}\n"
             # Publish atomically only if assembly succeeded; otherwise drop the
             # partial temp rather than leave it to be sourced or orphaned.
-            f"mv -f {_snap_tmp} {_quoted_snap} || rm -f {_snap_tmp}\n"
+            f"builtin command mv -f {_snap_tmp} {_quoted_snap} || "
+            f"builtin command rm -f {_snap_tmp}\n"
             f"builtin cd -- {_quoted_cwd} 2>/dev/null || true\n"
             f"printf '\\n{self._cwd_marker}%s{self._cwd_marker}\\n' \"$(pwd -P)\"\n"
         )
@@ -889,9 +898,7 @@ class BaseEnvironment(ABC):
         # vars into every tool response (issue #15459).  Linux bash is
         # silent here, but the redirect is harmless.
         if self._snapshot_ready:
-            parts.append(
-                f"source {_quoted_snap} >/dev/null 2>&1 || true"
-            )
+            parts.append(f"builtin source {_quoted_snap} >/dev/null 2>&1 || true")
 
         for name, present, value in saved_names:
             parts.append(
@@ -927,8 +934,10 @@ class BaseEnvironment(ABC):
         parts.append(f"eval '{escaped}'")
         parts.append("__hermes_ec=$?")
         # Restrict Hermes metadata files without changing the user's command
-        # umask. Snapshot files may contain env-carried secrets.
-        parts.append("umask 077")
+        # umask. Snapshot files may contain env-carried secrets. Use ``builtin``
+        # so a persisted user function named ``umask`` (sourced above) can't
+        # shadow it and defeat the private-mode protection.
+        parts.append("builtin umask 077")
 
         # Re-dump env vars to snapshot (atomic replacement to avoid races).
         # Chain mv on the export succeeding so a failed/partial dump never
@@ -942,8 +951,8 @@ class BaseEnvironment(ABC):
             parts.append(
                 f"__hermes_snap_tmp=$(mktemp {_snap_tmp_template}) && "
                 f"{{ {_export_dump_excluding_session_vars(_snap_tmp, passthrough_names)} "
-                f"&& mv -f {_snap_tmp} {_quoted_snap}; }} "
-                f"2>/dev/null || rm -f {_snap_tmp} 2>/dev/null || true"
+                f"&& builtin command mv -f {_snap_tmp} {_quoted_snap}; }} "
+                f"2>/dev/null || builtin command rm -f {_snap_tmp} 2>/dev/null || true"
             )
 
         # Emit the CWD stdout marker; all backends (including local, since
@@ -952,10 +961,14 @@ class BaseEnvironment(ABC):
         # the marker starts on its own line even if the command doesn't
         # end with a newline (e.g. printf 'exact'). We'll strip this
         # injected newline in _extract_cwd_from_output.
+        # ``builtin`` so a sourced user ``printf``/``exit`` function cannot
+        # hijack Hermes' own control flow (run attacker code on every command,
+        # corrupt the CWD marker, or swallow the real exit code).
         parts.append(
-            f"printf '\\n{self._cwd_marker}%s{self._cwd_marker}\\n' \"$(pwd -P)\""
+            f"builtin printf '\\n{self._cwd_marker}%s{self._cwd_marker}\\n' "
+            f"\"$(pwd -P)\""
         )
-        parts.append("exit $__hermes_ec")
+        parts.append("builtin exit $__hermes_ec")
 
         return "\n".join(parts)
 
@@ -1383,6 +1396,16 @@ class BaseEnvironment(ABC):
         """
         pass
 
+    def _preflight_execute(self) -> dict | None:
+        """Return a fail-closed result before spawning, or ``None`` to continue.
+
+        LocalEnvironment uses this for profile-boundary validation. Remote
+        backends intentionally inherit the no-op because they do not bridge
+        fresh profile routing / session identity into every command spawn — the
+        snapshot has no per-spawn routing authority to overwrite there.
+        """
+        return None
+
     # ------------------------------------------------------------------
     # Unified execute()
     # ------------------------------------------------------------------
@@ -1409,6 +1432,9 @@ class BaseEnvironment(ABC):
         it False: truncating those corrupts data, not just display.
         """
         self._before_execute()
+        blocked = self._preflight_execute()
+        if blocked is not None:
+            return blocked
 
         exec_command, sudo_stdin = self._prepare_command(command)
         # Guard against the `A && B &` subshell-wait trap by default.
